@@ -1,4 +1,4 @@
-use anyhow::{Context, Error};
+use anyhow::Error;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 
@@ -23,7 +23,15 @@ pub struct NativeStack {
     #[allow(dead_code)]
     process: remoteprocess::Process,
     symbol_cache: LruCache<u64, remoteprocess::StackFrame>,
+    /// How often we failed to get the native stack of a live thread
+    failures: u64,
 }
+
+/// The function name of a frame standing in for native frames we could not unwind
+const UNWIND_FAILED_FRAME: &str = "<native unwinding failed>";
+/// The function name of a frame standing in for native frames we could not merge with the python
+/// frames
+const MERGE_FAILED_FRAME: &str = "<native merge failed>";
 
 impl NativeStack {
     pub fn new(
@@ -46,6 +54,7 @@ impl NativeStack {
             libpython,
             process,
             symbol_cache: LruCache::new(NonZeroUsize::new(65536).unwrap()),
+            failures: 0,
         })
     }
 
@@ -62,23 +71,32 @@ impl NativeStack {
         // get the native stack from the thread
         let native_stack = match self.get_thread(thread) {
             Ok(s) => s,
-            Err(e) => {
-                if thread.active().is_ok() {
-                    return Err(e);
-                }
+            // If we can not get the active state, the thread is probably already dead
+            // => Ignore it
+            Err((_, e)) if thread.active().is_err() => {
                 debug!(
                     "No native thread stack for pid {} tid {} (dead): {e:?}",
                     self.process.pid,
                     thread.id()?
                 );
-                // If we can not get the active state, the thread is probably already dead
-                // => Ignore it
                 Vec::new()
+            }
+            // The python frames are complete without the native ones, so we keep them instead of
+            // failing the whole sample
+            Err((_, e)) => {
+                self.report_failure(thread.id().unwrap_or_default(), &e);
+                return Ok(with_failure_frame(UNWIND_FAILED_FRAME, frames));
             }
         };
 
         // TODO: merging the two stack together could happen outside of thread lock
-        self.merge_native_stack(frames, native_stack)
+        match self.merge_native_stack(frames, native_stack) {
+            Ok(merged) => Ok(merged),
+            Err(e) => {
+                self.report_failure(thread.id().unwrap_or_default(), &e);
+                Ok(with_failure_frame(MERGE_FAILED_FRAME, frames))
+            }
+        }
     }
 
     pub fn merge_native_stack(
@@ -281,36 +299,34 @@ impl NativeStack {
         for (tid, native_thread) in threads {
             // We are reusing the `merge_native_stack` method and just pass an
             // empty python stack.
-            let native_stack = match self
-                .get_thread(&native_thread)
-                .context("failed to get native thread stack frame pointers")
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    // If we can not get the active state, the thread is probably already dead
-                    // => Ignore it
-                    if native_thread.active().is_ok() {
-                        #[cfg(target_os = "linux")]
-                        println!(
-                            "Failed to get info for {tid}: {}",
-                            native_thread
-                                .active_status()
-                                .ok()
-                                .map(|it| it as char)
-                                .unwrap_or('?')
-                        );
-                        return Err(e);
+            let symbolized_stack = match self.get_thread(&native_thread) {
+                Ok(native_stack) => match self.merge_native_stack(&Vec::new(), native_stack) {
+                    Ok(merged) => merged,
+                    Err(e) => {
+                        self.report_failure(tid, &e);
+                        vec![failure_frame(MERGE_FAILED_FRAME)]
                     }
+                },
+                // If we can not get the active state, the thread is probably already dead
+                // => Ignore it
+                Err((_, e)) if native_thread.active().is_err() => {
                     debug!(
                         "No native thread stack for pid {} tid {} (dead): {e:?}",
                         self.process.pid, tid
                     );
                     continue;
                 }
+                // Keep the innermost frames we got and the thread itself, instead of failing the
+                // whole sample. The failure frame stands for the rest of the stack.
+                Err((native_stack, e)) => {
+                    self.report_failure(tid, &e);
+                    let mut merged = self
+                        .merge_native_stack(&Vec::new(), native_stack)
+                        .unwrap_or_default();
+                    merged.push(failure_frame(UNWIND_FAILED_FRAME));
+                    merged
+                }
             };
-            let symbolized_stack = self
-                .merge_native_stack(&Vec::new(), native_stack)
-                .context("failed to merge native-only stack")?;
 
             // Push new stack trace
             traces.push(StackTrace {
@@ -375,13 +391,64 @@ impl NativeStack {
         }
     }
 
-    fn get_thread(&mut self, thread: &remoteprocess::Thread) -> Result<Vec<u64>, Error> {
+    /// Unwinds the native stack of a thread. If unwinding fails part way, the error comes with the
+    /// addresses of the frames we got until then.
+    fn get_thread(
+        &mut self,
+        thread: &remoteprocess::Thread,
+    ) -> Result<Vec<u64>, (Vec<u64>, Error)> {
         let mut stack = Vec::new();
-        for ip in self.unwinder.cursor(thread)? {
-            stack.push(ip?);
+        let cursor = match self.unwinder.cursor(thread) {
+            Ok(cursor) => cursor,
+            Err(e) => return Err((stack, e.into())),
+        };
+        for ip in cursor {
+            match ip {
+                Ok(ip) => stack.push(ip),
+                Err(e) => return Err((stack, e.into())),
+            }
         }
         Ok(stack)
     }
+
+    /// Logs a failure to get the native stack of a live thread. This can happen in every sample,
+    /// so only some of them are logged as warnings.
+    fn report_failure(&mut self, tid: Tid, error: &Error) {
+        self.failures += 1;
+        if self.failures.is_power_of_two() {
+            warn!(
+                "Failed to get the native stack of pid {} tid {tid} ({} times so far): {error:#}",
+                self.process.pid, self.failures
+            );
+        } else {
+            debug!(
+                "Failed to get the native stack of pid {} tid {tid}: {error:#}",
+                self.process.pid
+            );
+        }
+    }
+}
+
+/// A frame standing in for native frames we could not get
+fn failure_frame(name: &str) -> Frame {
+    Frame {
+        filename: "?".to_owned(),
+        name: name.to_owned(),
+        line: 0,
+        short_filename: None,
+        module: None,
+        locals: None,
+        is_entry: true,
+        is_shim_entry: true,
+    }
+}
+
+/// The python frames of a thread, below a frame showing that its native frames are missing
+fn with_failure_frame(name: &str, frames: &[Frame]) -> Vec<Frame> {
+    let mut result = Vec::with_capacity(frames.len() + 1);
+    result.push(failure_frame(name));
+    result.extend(frames.iter().cloned());
+    result
 }
 
 #[derive(Debug)]
