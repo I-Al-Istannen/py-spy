@@ -52,6 +52,10 @@ pub struct Frame {
     pub is_entry: bool,
     /// If the last frame was a shim. This is used in Python 3.12+ to detect entry frames.
     pub is_shim_entry: bool,
+    /// For native frames, the address in their module as its headers and debug info number it,
+    /// so they can be symbolicated later, e.g. with debug info that is not on this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_addr: Option<u64>,
 }
 
 #[derive(Debug, Hash, Eq, PartialEq, Ord, PartialOrd, Clone, Serialize)]
@@ -233,6 +237,7 @@ where
             locals,
             is_entry,
             is_shim_entry: false,
+            module_addr: None,
         });
 
         frame_ptr = frame.back();
@@ -374,6 +379,7 @@ impl ProcessInfo {
             locals: None,
             is_entry: true,
             is_shim_entry: true,
+            module_addr: None,
         }
     }
 }

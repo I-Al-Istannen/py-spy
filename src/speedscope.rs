@@ -290,6 +290,7 @@ mod tests {
             locals: None,
             is_entry: true,
             is_shim_entry: false,
+            module_addr: None,
         };
 
         let trace = stack_trace::StackTrace {

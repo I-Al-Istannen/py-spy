@@ -188,6 +188,7 @@ impl NativeStack {
                         locals: None,
                         is_entry: true,
                         is_shim_entry: true,
+                        module_addr: None,
                     });
                 });
 
@@ -376,6 +377,7 @@ impl NativeStack {
                     locals: None,
                     is_entry: true,
                     is_shim_entry: true,
+                    module_addr: frame.module_addr,
                 })
             }
             None => Some(Frame {
@@ -387,6 +389,7 @@ impl NativeStack {
                 module: Some(frame.module.clone()),
                 is_entry: true,
                 is_shim_entry: true,
+                module_addr: frame.module_addr,
             }),
         }
     }
@@ -440,6 +443,7 @@ fn failure_frame(name: &str) -> Frame {
         locals: None,
         is_entry: true,
         is_shim_entry: true,
+        module_addr: None,
     }
 }
 

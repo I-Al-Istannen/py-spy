@@ -291,6 +291,7 @@ fn record_samples(pid: remoteprocess::Pid, config: &Config) -> Result<(), Error>
                     locals: None,
                     is_entry: true,
                     is_shim_entry: true,
+                    module_addr: None,
                 });
             }
 
